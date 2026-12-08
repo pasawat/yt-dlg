@@ -18,6 +18,7 @@ Note:
 from __future__ import annotations
 
 import time
+import uuid
 from pathlib import Path
 from threading import RLock, Thread
 from typing import TYPE_CHECKING, Any, Callable
@@ -48,9 +49,14 @@ def synchronized(lock: RLock) -> Callable[..., Any]:
 
     def _decorator(func: Callable) -> Callable[..., Any]:
         def _wrapper(*args, **kwargs) -> Any:
-            lock.acquire()
-            ret_value: Any = func(*args, **kwargs)
-            lock.release()
+            # Use a context manager so that the lock is always released
+            # even if the wrapped function raises an exception. Releasing
+            # the lock manually with acquire()/release() would leave the
+            # lock held forever on error and freeze every thread that
+            # touches the download list
+            with lock:
+                ret_value: Any = func(*args, **kwargs)
+
             return ret_value
 
         return _wrapper
@@ -88,7 +94,10 @@ class DownloadItem:
     def __init__(self, url: str, options: list[str]):
         self.url: str = url
         self.options: list[str] = options
-        self.object_id: int = hash(url + str(options))
+        # Use a random UUID instead of hash() to avoid collisions between
+        # different download items and duplicate ids when the same URL with
+        # the same options is added to the list
+        self.object_id: int = uuid.uuid4().int & 0x7FFFFFFF
         self._stage: str = self.STAGES[0]
         self.path: str = ""
         self.filenames: list[str] = []
@@ -387,7 +396,7 @@ class DownloadManager(Thread):
         opt_manager: OptionsManager,
         log_manager: LogManager | None = None,
         daemon=False,
-    ):
+    ) -> None:
         super().__init__()
         self.parent = parent
         self.opt_manager = opt_manager
@@ -433,8 +442,14 @@ class DownloadManager(Thread):
                 worker = self._get_worker()
 
                 if worker is not None:
-                    worker.download(item.url, item.options, item.object_id)
+                    # Change the stage to 'Active' *before* starting the
+                    # download to avoid a race condition where the worker
+                    # finishes the job and reports the 'Finished' status back
+                    # to the GUI before the manager marks the item as
+                    # 'Active', which would leave the item stuck on the
+                    # 'Active' stage forever
                     self.download_list.change_stage(item.object_id, "Active")
+                    worker.download(item.url, item.options, item.object_id)
 
             if item is None and self._jobs_done():
                 break
@@ -564,7 +579,7 @@ class Worker(Thread):
         youtubedl_path: str,
         log_manager: LogManager | None = None,
         worker: int | None = None,
-    ):
+    ) -> None:
         super().__init__()
         # Use Daemon ?
         # self.setDaemon(True)
@@ -707,7 +722,7 @@ class Worker(Thread):
         then the Worker will wait until it receives a reply from the GUI.
 
         Args:
-            signal (str): Unique string that informs the GUI about the
+            signal (str): Unique signal string that informs the GUI about the
                 communication procedure.
 
             data (dict): Python dictionary which holds the data to be sent
