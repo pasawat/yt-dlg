@@ -14,7 +14,7 @@ from pathlib import Path
 from threading import Thread
 from typing import TYPE_CHECKING, Any
 from urllib.error import HTTPError, URLError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 import wx
 
@@ -52,12 +52,13 @@ class UpdateThread(Thread):
 
     """
 
-    LATEST_YOUTUBE_DL: str = "https://yt-dl.org/latest/"
-    GITHUB_API: str = "https://api.github.com/"
+    LATEST_YOUTUBE_DL: str = "https://yt-dl.org"
+    GITHUB_API: str = "https://github.com"
     LATEST_YOUTUBE_DL_API: str = (
         GITHUB_API + "repos/ytdl-org/youtube-dl/releases/latest"
     )
-    DOWNLOAD_TIMEOUT: int = 10
+    DOWNLOAD_TIMEOUT: int = 60
+    USER_AGENT: str = "yt-dlg-updater/1.0"
 
     def __init__(
         self,
@@ -72,7 +73,7 @@ class UpdateThread(Thread):
         self.quiet: bool = quiet
 
         if self.cli_backend == YTDLP_BIN:
-            self.LATEST_YOUTUBE_DL = "https://github.com/yt-dlp/yt-dlp/releases/"
+            self.LATEST_YOUTUBE_DL = "https://github.com"
             self.LATEST_YOUTUBE_DL_API = (
                 f"{self.GITHUB_API}repos/yt-dlp/yt-dlp/releases/latest"
             )
@@ -83,18 +84,25 @@ class UpdateThread(Thread):
 
     def get_latest_sourcefile(self) -> str:
         """Get the URL file name of the latest asset"""
-        source_file: str = self.GITHUB_API
+        source_file: str = ""
         try:
-            stream = urlopen(self.LATEST_YOUTUBE_DL_API, timeout=self.DOWNLOAD_TIMEOUT)
+            req = Request(
+                self.LATEST_YOUTUBE_DL_API,
+                headers={"User-Agent": self.USER_AGENT},
+            )
+            with urlopen(req, timeout=self.DOWNLOAD_TIMEOUT) as stream:
+                latest_json: dict[str, Any] = json.load(stream)
 
-            latest_json: dict[str, Any] = json.load(stream)
-            latest_assets: list[dict[str, Any]] = latest_json["assets"]
+            latest_assets: list[dict[str, Any]] = latest_json.get("assets", [])
 
             for asset in latest_assets:
-                if asset["name"] == self.cli_backend:
-                    source_file = asset["browser_download_url"]
+                if asset.get("name") == self.cli_backend:
+                    source_file = asset.get("browser_download_url", "")
                     break
-        except (HTTPError, URLError, json.JSONDecodeError) as error:
+
+            if not source_file:
+                self._talk_to_gui("error", f"Asset '{self.cli_backend}' not found in release")
+        except (HTTPError, URLError, json.JSONDecodeError, OSError) as error:
             self._talk_to_gui("error", str(error))
 
         return source_file
@@ -103,24 +111,42 @@ class UpdateThread(Thread):
         self._talk_to_gui("download")
 
         source_file: str = self.get_latest_sourcefile()
-        destination_file: str = str(Path(self.download_path) / Path(self.cli_backend))
+        if not source_file:
+            if not self.quiet:
+                self._talk_to_gui("finish")
+            return
+
+        dest_path = Path(self.download_path) / Path(self.cli_backend)
+        temp_path = Path(self.download_path) / Path(f"{self.cli_backend}.tmp")
 
         check_path(self.download_path)
 
         try:
-            stream = urlopen(source_file, timeout=self.DOWNLOAD_TIMEOUT)
+            req = Request(source_file, headers={"User-Agent": self.USER_AGENT})
+            with urlopen(req, timeout=self.DOWNLOAD_TIMEOUT) as stream:
+                data = stream.read()
 
-            with open(destination_file, "wb") as dest_file:
-                dest_file.write(stream.read())
+            # Verify binary size (> 1MB) to prevent writing HTML/JSON error pages
+            if len(data) < 1_000_000:
+                raise ValueError(f"Downloaded file too small ({len(data)} bytes)")
 
-            # Have to set the executable flag on linux
+            with open(temp_path, "wb") as temp_file:
+                temp_file.write(data)
+
+            # Have to set the executable flag on linux/macOS
             if not IS_WINDOWS:
-                mode = os.stat(destination_file).st_mode
-                mode |= mode | stat.S_IEXEC
-                os.chmod(destination_file, mode)
+                mode = os.stat(temp_path).st_mode
+                mode |= stat.S_IEXEC
+                os.chmod(temp_path, mode)
 
+            os.replace(temp_path, dest_path)
             self._talk_to_gui("correct")
-        except (HTTPError, URLError, OSError) as error:
+        except (HTTPError, URLError, OSError, ValueError) as error:
+            if temp_path.exists():
+                try:
+                    temp_path.unlink()
+                except OSError:
+                    pass
             self._talk_to_gui("error", str(error))
 
         if not self.quiet:
