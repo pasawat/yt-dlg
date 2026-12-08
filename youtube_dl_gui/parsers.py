@@ -1,6 +1,7 @@
 """yt-dlg module responsible for parsing the options. """
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 from typing import Any
 
@@ -87,7 +88,9 @@ class OptionsParser:
             OptionHolder("write_thumbnail", "--write-thumbnail", False),
             OptionHolder("min_filesize", "--min-filesize", 0),
             OptionHolder("max_filesize", "--max-filesize", 0),
-            OptionHolder("write_all_subs", "--all-subs", False),
+            # NOTE '--all-subs' is deprecated on yt-dlp and it has been
+            # replaced by '--sub-langs all --write-subs'
+            OptionHolder("write_all_subs", "--write-subs", False),
             OptionHolder("write_auto_subs", "--write-auto-sub", False),
             OptionHolder("write_subs", "--write-sub", False),
             OptionHolder("keep_video", "-k", False),
@@ -103,7 +106,9 @@ class OptionsParser:
             OptionHolder("audio_quality", "--audio-quality", "5", ["to_audio"]),
             OptionHolder("youtube_dl_debug", "-v", False),
             OptionHolder("ignore_config", "--ignore-config", False),
-            OptionHolder("native_hls", "--hls-prefer-native", False),
+            # NOTE '--hls-prefer-native' is deprecated on yt-dlp and it has
+            # been replaced by '--downloader m3u8:native'
+            OptionHolder("native_hls", "--downloader", False),
             OptionHolder("nomtime", "--no-mtime", False),
             OptionHolder("embed_thumbnail", "--embed-thumbnail", False),
             OptionHolder("add_metadata", "--add-metadata", False),
@@ -168,6 +173,24 @@ class OptionsParser:
                     assert 0 <= int(value) <= 9
 
                     options_list.extend((option.flag, str(value)))
+            elif option.name == "write_all_subs":
+                # NOTE Special case
+                # '--all-subs' is deprecated on yt-dlp. Use
+                # '--sub-langs all --write-subs' instead
+                value = options_dict[option.name]
+
+                if value != option.default_value:
+                    options_list.extend(("--sub-langs", "all"))
+                    options_list.append(option.flag)
+            elif option.name == "native_hls":
+                # NOTE Special case
+                # '--hls-prefer-native' is deprecated on yt-dlp. Use
+                # '--downloader m3u8:native' instead which must be added
+                # as two separate elements in the options list
+                value = options_dict[option.name]
+
+                if value != option.default_value:
+                    options_list.extend((option.flag, "m3u8:native"))
             elif option.check_requirements(options_dict):
                 value = options_dict[option.name]
 
@@ -191,33 +214,26 @@ class OptionsParser:
             options_list (list): Reference to options list to parse.
 
         """
-        # TODO: Handle special cases of single and doble queotes in options better
+        # Use shlex to correctly handle quoted arguments instead of
+        # splitting on spaces manually.
+        # NOTE: 'posix=False' is used so that backslashes on Windows paths
+        # are NOT treated as escape characters
+        try:
+            cmd_args_list: list[str] = shlex.split(
+                options_dict["cmd_args"], posix=False
+            )
+        except ValueError:
+            # Unbalanced quotes, fall back to a simple whitespace split
+            # instead of raising an error to the GUI
+            cmd_args_list = options_dict["cmd_args"].split()
 
-        # Indicates whether an item needs special handling
-        special_case = False
+        for item in cmd_args_list:
+            # Strip the surrounding quotes since the arguments are passed
+            # directly to the CLI backend without any shell interpretation
+            if len(item) >= 2 and item[0] == item[-1] and item[0] in ("'", '"'):
+                item = item[1:-1]
 
-        # Temp list to hold special items
-        special_items = []
-
-        for item in options_dict["cmd_args"].split():
-            # Its a special case if its already a special case
-            # or an item starts with single/double quotes
-            special_case = special_case or item[0] in ['"', "'"]
-
-            if special_case:
-                special_items.append(item)
-            else:
-                options_list.append(item)
-
-            # If its a special case and we meet a double quote
-            # at the end of the item, special case is over and
-            # we need to join, filter and append our special items
-            # to the options list
-            if special_case and item[-1] in ['"', "'"]:
-                options_list.append(" ".join(special_items)[1:-1])
-
-                special_case = False
-                special_items = []
+            options_list.append(item)
 
     @staticmethod
     def _build_savepath(options_dict: dict[str, str]) -> None:
@@ -274,7 +290,7 @@ class OptionsParser:
         """Build the filesize options values.
 
         We use this method to build the values of 'min_filesize' and
-        'max_filesize' options and store them back to options dictionary.
+        'max_filesize' options and store it back to options dictionary.
 
         Args:
             options_dict (dict): Copy of the original options dictionary.
