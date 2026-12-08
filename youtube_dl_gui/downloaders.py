@@ -18,7 +18,7 @@ from threading import Thread
 from time import sleep
 from typing import IO, Any, Callable
 
-from .utils import IS_WINDOWS, get_encoding
+from .utils import IS_WINDOWS
 
 
 # noinspection PyUnresolvedReferences
@@ -46,30 +46,43 @@ class PipeReader(Thread):
         self._filedescriptor: IO[str] | None = None
         self._running: bool = True
         self._queue: Queue[str] = queue
+        self._ignore_line: bool = False
         self.start()
 
     def run(self) -> None:
-        # Flag to ignore specific lines
-        ignore_line: bool = False
-
         while self._running:
             if self._filedescriptor is not None and not self._filedescriptor.closed:
-                pipedata: str = self._filedescriptor.read()
+                try:
+                    # Read one line at a time instead of reading the whole
+                    # pipe with .read(). Using .read() would block the thread
+                    # until EOF (i.e. until the child process exits) leaving
+                    # stderr undrained during the download. If the child
+                    # process writes more than the OS pipe buffer (~64KB)
+                    # to stderr it will block and the download will hang
+                    pipedata: str = self._filedescriptor.readline()
+                except (ValueError, OSError):
+                    # The file descriptor was closed from another thread
+                    # or an I/O error occurred
+                    pipedata = ""
 
-                for line in pipedata.splitlines():
-                    # Ignore ffmpeg stderr
-                    if "ffmpeg version" in line:
-                        ignore_line = True
-                    if not ignore_line and line:
-                        self._queue.put_nowait(line)
+                if pipedata:
+                    for line in pipedata.splitlines():
+                        # Ignore ffmpeg stderr
+                        if "ffmpeg version" in line:
+                            self._ignore_line = True
+                        if not self._ignore_line and line:
+                            self._queue.put_nowait(line)
 
-                ignore_line = False
+                    # Do not sleep here since more lines may be pending
+                    continue
 
             sleep(self.WAIT_TIME)
 
     def attach_filedescriptor(self, filedesc: IO[str] | None = None) -> None:
         """Attach a filedescriptor to the PipeReader."""
         self._filedescriptor = filedesc
+        # Reset the 'ignore line' flag for the newly attached descriptor
+        self._ignore_line = False
 
     def join(self, timeout=None) -> None:
         self._running = False
@@ -171,7 +184,14 @@ class YoutubeDLDownloader:
                 with contextlib.suppress(ValueError):
                     stdout = self._proc.stdout.readline().rstrip()
             if stdout:
-                data_dict = extract_data(stdout)
+                # Do not let an unexpected CLI backend output line kill
+                # the worker thread silently
+                try:
+                    data_dict = extract_data(stdout)
+                except (IndexError, ValueError):
+                    self._log(f"Failed to parse output line: {stdout}")
+                    data_dict = {}
+
                 self._extract_info(data_dict)
                 self._hook_data(data_dict)
 
@@ -184,6 +204,9 @@ class YoutubeDLDownloader:
 
             if self._is_warning(stderr):
                 self._set_returncode(self.WARNING)
+
+            if self._is_error(stderr):
+                self._set_returncode(self.ERROR)
 
         if self._proc and self._proc.returncode > 0:
             proc_return_code = self._proc.returncode
@@ -199,14 +222,21 @@ class YoutubeDLDownloader:
         if not self._proc_is_alive():
             return
 
-        self._proc.stdout.close()
-        self._proc.stderr.close()
-
         with contextlib.suppress(ProcessLookupError):
             if IS_WINDOWS:
-                # os.killpg is not available on Windows
+                # Use 'taskkill' to terminate the whole process tree so that
+                # both yt-dlp.exe and its ffmpeg.exe child processes are
+                # closed. os.killpg is not available on Windows
                 # See: https://bugs.python.org/issue5115
-                self._proc.kill()
+                #
+                # NOTE: We do NOT close stdout/stderr from this thread since
+                # the worker thread might be blocked reading from them and
+                # closing a pipe from another thread does not interrupt the
+                # blocking read on Windows
+                subprocess.run(
+                    ["taskkill", "/PID", str(self._proc.pid), "/T", "/F"],
+                    creationflags=subprocess.CREATE_NO_WINDOW,  # type: ignore[attr-defined]
+                )
 
                 # When we kill the child process on Windows the return code
                 # gets set to 1, so we want to reset the return code back to 0
@@ -230,9 +260,17 @@ class YoutubeDLDownloader:
 
     @staticmethod
     def _is_warning(stderr: str) -> bool:
+        """Check if the given stderr line is a WARNING message."""
         warning_error = stderr.split(":")[0]
         warning_error = warning_error.strip()
-        return warning_error in ["WARNING", "ERROR"]
+        return warning_error == "WARNING"
+
+    @staticmethod
+    def _is_error(stderr: str) -> bool:
+        """Check if the given stderr line is an ERROR message."""
+        error = stderr.split(":")[0]
+        error = error.strip()
+        return error == "ERROR"
 
     def _last_data_hook(self) -> None:
         """Set the last data information based on the return code."""
@@ -321,12 +359,16 @@ class YoutubeDLDownloader:
         """
         info = None
 
+        # Always use utf-8 regardless of the system locale (e.g. cp874 on
+        # Thai Windows) so that non-ASCII filenames do not crash the reader
+        # threads with a UnicodeDecodeError
         kwargs = dict(
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             universal_newlines=True,
-            encoding=get_encoding(),
+            encoding="utf-8",
+            errors="replace",
             creationflags=0,
         )
 
@@ -401,13 +443,16 @@ def extract_data(stdout: str) -> dict[str, str]:
     # Fix output of yt-dlp compatible with youtube-dl
     stdout_list: list[str] = re.sub(r"~\s+", "~", stdout, count=1).split()
 
+    if not stdout_list:
+        return data_dictionary
+
     stdout_list[0] = stdout_list[0].lstrip("\r")
 
     if stdout_list[0] == "[download]":
         data_dictionary["status"] = "Downloading"
 
         # Get path, filename & extension
-        if stdout_list[1] == "Destination:":
+        if len(stdout_list) > 1 and stdout_list[1] == "Destination:":
             path, filename, extension = extract_filename(" ".join(stdout_list[2:]))
 
             data_dictionary["path"] = path
@@ -415,30 +460,39 @@ def extract_data(stdout: str) -> dict[str, str]:
             data_dictionary["extension"] = extension
 
         # Get progress info
-        if "%" in stdout_list[1]:
+        if len(stdout_list) > 1 and "%" in stdout_list[1]:
             if stdout_list[1] == "100%":
                 data_dictionary["speed"] = ""
                 data_dictionary["eta"] = ""
                 data_dictionary["percent"] = "100%"
-                data_dictionary["filesize"] = stdout_list[3]
-            else:
+                if len(stdout_list) > 3:
+                    data_dictionary["filesize"] = stdout_list[3]
+            elif len(stdout_list) > 7:
                 data_dictionary["percent"] = stdout_list[1]
                 data_dictionary["filesize"] = stdout_list[3]
                 data_dictionary["speed"] = stdout_list[5]
                 data_dictionary["eta"] = stdout_list[7]
 
         # Get playlist info
-        if stdout_list[1] == "Downloading" and stdout_list[2] == "video":
+        if (
+            len(stdout_list) > 5
+            and stdout_list[1] == "Downloading"
+            and stdout_list[2] == "video"
+        ):
             data_dictionary["playlist_index"] = stdout_list[3]
             data_dictionary["playlist_size"] = stdout_list[5]
 
         # Remove the 'and merged' part from stdout when using ffmpeg to merge the formats
-        if stdout_list[-3] == "downloaded" and stdout_list[-1] == "merged":
+        if (
+            len(stdout_list) > 3
+            and stdout_list[-3] == "downloaded"
+            and stdout_list[-1] == "merged"
+        ):
             stdout_list = stdout_list[:-2]
             data_dictionary["percent"] = "100%"
 
         # Get file already downloaded status
-        if stdout_list[-1] == "downloaded":
+        if len(stdout_list) > 4 and stdout_list[-1] == "downloaded":
             data_dictionary["status"] = "Already Downloaded"
             path, filename, extension = extract_filename(" ".join(stdout_list[1:-4]))
 
@@ -467,7 +521,7 @@ def extract_data(stdout: str) -> dict[str, str]:
         data_dictionary["status"] = "Post Processing"
 
         # Get final extension after merging process
-        if stdout_list[1] == "Merging":
+        if len(stdout_list) > 1 and stdout_list[1] == "Merging":
             path, filename, extension = extract_filename(" ".join(stdout_list[4:]))
 
             data_dictionary["path"] = path
@@ -475,7 +529,7 @@ def extract_data(stdout: str) -> dict[str, str]:
             data_dictionary["extension"] = extension
 
         # Get final extension ffmpeg post process simple (not file merge)
-        if stdout_list[1] == "Destination:":
+        if len(stdout_list) > 1 and stdout_list[1] == "Destination:":
             path, filename, extension = extract_filename(" ".join(stdout_list[2:]))
 
             data_dictionary["path"] = path
@@ -483,14 +537,14 @@ def extract_data(stdout: str) -> dict[str, str]:
             data_dictionary["extension"] = extension
 
         # Get final extension after recoding process
-        if stdout_list[1] == "Converting":
+        if len(stdout_list) > 1 and stdout_list[1] == "Converting":
             path, filename, extension = extract_filename(" ".join(stdout_list[8:]))
 
             data_dictionary["path"] = path
             data_dictionary["filename"] = filename
             data_dictionary["extension"] = extension
 
-    elif stdout_list[0][0] == "[" and stdout_list[0] != "[debug]":
+    elif stdout_list[0][:1] == "[" and stdout_list[0] != "[debug]":
         data_dictionary["status"] = "Pre Processing"
 
     return data_dictionary
