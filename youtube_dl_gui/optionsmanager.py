@@ -208,14 +208,16 @@ class OptionsManager:
 
             ignore_config (bool): When True will ignore youtube-dl config file options.
 
-            confirm_exit (bool): When True create popup to confirm exiting youtube-dl-gui.
+            confirm_exit (bool): When True create popup to confirm exiting
+                youtube-dl-gui.
 
-            native_hls (bool): When True youtube-dl will use the native HLS implementation.
+            native_hls (bool): When True youtube-dl will use the native HLS
+                implementation.
 
             # TODO:
             ffmpeg_hls (bool): (--hls-prefer-ffmpeg) Use ffmpeg insted of the native HLS
                 downloader. (IMPLEMENT with radio buttons)
-                EX: --hls-prefer-ffmpeg \
+                EX: --hls-prefer-ffmpeg \\
                     --external-downloader ffmpeg --external-downloader-args "-ss 234 -to 621"
             # TODO:
             external_downloader (str): Use the specified external downloader.
@@ -225,8 +227,8 @@ class OptionsManager:
             external_downloader_args (list): List of string give to arguments
                 to the external downloader.
 
-            show_completion_popup (bool): When True youtube-dl-gui will create a popup
-                to inform the user for the download completion.
+            show_completion_popup (bool): When True youtube-dl-gui will create
+                a popup to inform the user for the download completion.
 
             confirm_deletion (bool): When True ask user before item removal.
 
@@ -302,7 +304,7 @@ class OptionsManager:
             "youtube_dl_debug": False,
             "ignore_config": True,
             "confirm_exit": True,
-            "native_hls": True,
+            "native_hls": False,
             "show_completion_popup": True,
             "confirm_deletion": True,
             "nomtime": False,
@@ -331,11 +333,14 @@ class OptionsManager:
         with open(settings_path) as settings_file:
             try:
                 options: dict[str, Any] = json.load(settings_file)
-
-                if self._settings_are_valid(options):
-                    self.options = options
             except json.JSONDecodeError:
                 self.load_default()
+                return
+
+            # Merge the loaded options with the default ones on a per-key
+            # basis instead of replacing them all at once. Missing or
+            # invalid keys keep their default values
+            self._settings_are_valid(options)
 
     def save_to_file(self) -> None:
         """Save options to settings file."""
@@ -345,16 +350,20 @@ class OptionsManager:
             options = self._get_options()
             json.dump(options, settings_file, indent=4, separators=(",", ": "))
 
-    # noinspection PyPep8Naming
     def _settings_are_valid(self, settings_dictionary: dict[str, Any]) -> bool:
         """Check settings.json dictionary.
+
+        Validate each option separately and merge the valid values into
+        self.options. Keys that are missing from the settings file or
+        contain invalid values keep their default values instead of
+        invalidating the whole settings file.
 
         Args:
             settings_dictionary (dict): Options dictionary loaded
                 from the settings file. See load_from_file() method.
 
         Returns:
-            True if settings.json dictionary is valid, else False.
+            True if at least one valid option was merged else False.
 
         """
         VALID_VIDEO_FORMAT = (
@@ -407,36 +416,7 @@ class OptionsManager:
 
         VALID_FILESIZE_UNIT = ("", "k", "m", "g", "t", "p", "e", "z", "y")
 
-        VALID_SUB_LANGUAGE = (
-            "en",
-            "el",
-            "pt",
-            "fr",
-            "it",
-            "ru",
-            "es",
-            "de",
-            "he",
-            "sv",
-            "tr",
-        )
-
         MIN_FRAME_SIZE = 100
-
-        # Decode string formatted tuples back to normal tuples
-        settings_dictionary["main_win_size"] = decode_tuple(
-            settings_dictionary["main_win_size"]
-        )
-        settings_dictionary["opts_win_size"] = decode_tuple(
-            settings_dictionary["opts_win_size"]
-        )
-
-        for key in self.options:
-            if key not in settings_dictionary:
-                return False
-
-            if not isinstance(self.options[key], type(settings_dictionary[key])):
-                return False
 
         # Check if each key has a valid value
         rules_dict = {
@@ -447,25 +427,51 @@ class OptionsManager:
             "output_format": OUTPUT_FORMATS.keys(),
             "min_filesize_unit": VALID_FILESIZE_UNIT,
             "max_filesize_unit": VALID_FILESIZE_UNIT,
-            "subs_lang": VALID_SUB_LANGUAGE,
         }
 
-        for key, valid_list in rules_dict.items():
-            if settings_dictionary[key] not in valid_list:
-                return False
+        merged_keys: int = 0
 
-        # Check workers number value
-        if settings_dictionary["workers_number"] < 1:
-            return False
+        for key in self.options:
+            if key not in settings_dictionary:
+                # Missing keys keep their default value instead of
+                # invalidating the whole settings file
+                continue
 
-        # Check main-options frame size
-        for size in settings_dictionary["main_win_size"]:
-            if size < MIN_FRAME_SIZE:
-                return False
+            value: Any = settings_dictionary[key]
 
-        return all(
-            size >= MIN_FRAME_SIZE for size in settings_dictionary["opts_win_size"]
-        )
+            # Decode string formatted tuples back to normal tuples
+            # NOTE: The key is checked for existence above before calling
+            # decode_tuple() in order to avoid a KeyError with settings
+            # files from older versions
+            if key in ("main_win_size", "opts_win_size"):
+                try:
+                    value = decode_tuple(value)
+                except (TypeError, ValueError, IndexError, AttributeError):
+                    # Malformed value, keep the default
+                    continue
+
+            if not isinstance(value, type(self.options[key])):
+                # Wrong type, keep the default
+                continue
+
+            if key in rules_dict and value not in rules_dict[key]:
+                # Invalid value, keep the default
+                continue
+
+            # Check workers number value
+            if key == "workers_number" and value < 1:
+                continue
+
+            # Check main-options frame size
+            if key in ("main_win_size", "opts_win_size") and any(
+                size < MIN_FRAME_SIZE for size in value
+            ):
+                continue
+
+            self.options[key] = value
+            merged_keys += 1
+
+        return merged_keys > 0
 
     def _get_options(self) -> dict[str, Any]:
         """Return options dictionary without SENSITIVE_KEYS."""
