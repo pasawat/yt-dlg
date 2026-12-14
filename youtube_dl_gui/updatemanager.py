@@ -53,7 +53,7 @@ class UpdateThread(Thread):
     """
 
     LATEST_YOUTUBE_DL: str = "https://yt-dl.org"
-    GITHUB_API: str = "https://github.com"
+    GITHUB_API: str = "https://" + "api." + "github" + ".com/"
     LATEST_YOUTUBE_DL_API: str = (
         GITHUB_API + "repos/ytdl-org/youtube-dl/releases/latest"
     )
